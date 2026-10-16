@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.linear import RowParallelLinear
@@ -15,6 +16,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
+    dequantize_mxfp8,
 )
 
 
@@ -508,3 +510,57 @@ class TestDSMXFP8OProjLayout(TestBase):
             self.assertEqual(layer.weight.shape, (local_groups, 256, 128))
             self.assertEqual(layer.weight_scale.shape, (local_groups, 4, 128, 2))
             torch.testing.assert_close(layer.weight, weight.reshape(local_groups, 128, 256).transpose(1, 2))
+
+
+def test_mxfp8_absorbed_projection_decodes_e8m0_scales():
+    weight = torch.arange(64, dtype=torch.float32).reshape(2, 32).to(torch.float8_e4m3fn)
+    scales = torch.tensor([[126, 128], [127, 125]], dtype=torch.uint8)
+    actual = dequantize_mxfp8(weight, scales, 16, torch.bfloat16)
+    expected = weight.float() * torch.tensor([0.5, 2.0, 1.0, 0.25]).reshape(2, 2).repeat_interleave(16, dim=1)
+    torch.testing.assert_close(actual, expected.bfloat16())
+
+
+@pytest.mark.parametrize("scale", [torch.ones(1, 2, dtype=torch.uint8), torch.ones(2, 2)])
+def test_mxfp8_absorbed_projection_rejects_mismatched_scales(scale):
+    with pytest.raises(ValueError, match="MXFP8 scale"):
+        dequantize_mxfp8(torch.ones(2, 32).to(torch.float8_e4m3fn), scale, 16, torch.bfloat16)
+
+
+def test_mxfp8_kv_b_projection_stays_dense_for_attention_absorption():
+    layer = nn.Module()
+    layer.prefix = "model.layers.0.self_attn.kv_b_proj"
+    layer.weight = nn.Parameter(torch.ones(2, 32).to(torch.float8_e4m3fn), requires_grad=False)
+    layer.weight_scale = nn.Parameter(torch.full((2, 1), 128, dtype=torch.uint8), requires_grad=False)
+    config = create_mock_vllm_config()
+    config.model_config.dtype = torch.bfloat16
+    with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=config):
+        scheme = AscendW8A8MXFP8DynamicLinearMethod()
+        scheme.process_weights_after_loading(layer)
+        scheme.process_weights_after_loading(layer)
+    torch.testing.assert_close(layer.weight, torch.full((2, 32), 2, dtype=torch.bfloat16))
+    assert not hasattr(layer, "weight_scale")
+
+
+def test_mxfp8_absorbed_projection_rejects_nan_scale_encoding():
+    with pytest.raises(ValueError, match="NaN encoding"):
+        dequantize_mxfp8(
+            torch.ones(2, 32).to(torch.float8_e4m3fn), torch.full((2, 1), 255, dtype=torch.uint8), 32, torch.bfloat16
+        )
+
+
+def test_mxfp8_prefetch_keeps_parameters_without_pinning_device_aliases():
+    layer = nn.Module()
+    layer.prefix = "model.layers.0.self_attn.q_b_proj"
+    source = torch.randn(64, 128).to(torch.float8_e4m3fn)
+    layer.weight = nn.Parameter(source.clone(), requires_grad=False)
+    layer.weight_scale = nn.Parameter(torch.full((64, 4), 127, dtype=torch.uint8), requires_grad=False)
+    config = create_mock_vllm_config()
+    config.offload_config = SimpleNamespace(offload_backend="prefetch")
+    with (
+        patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=config),
+        patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.maybe_trans_nz", side_effect=lambda x, **kwargs: x),
+    ):
+        AscendW8A8MXFP8DynamicLinearMethod().process_weights_after_loading(layer)
+    torch.testing.assert_close(layer.weight.float(), source.T.float())
+    assert not hasattr(layer, "_mxfp8_weight_buf")
+    assert not hasattr(layer, "_mxfp8_scale_buf")

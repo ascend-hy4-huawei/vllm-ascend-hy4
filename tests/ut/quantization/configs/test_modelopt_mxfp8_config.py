@@ -142,3 +142,14 @@ class TestAscendModelOptMxFp8Config(TestBase):
     def test_get_min_capability_is_not_available_on_ascend(self):
         with self.assertRaises(NotImplementedError):
             AscendModelOptMxFp8Config.get_min_capability()
+
+
+def test_hy4_visual_projection_keeps_bf16_without_checkpoint_exclusions():
+    config = AscendModelOptMxFp8Config.from_config(
+        {
+            "quant_method": "modelopt",
+            "quantization": {"quant_algo": "MXFP8", "kv_cache_quant_algo": None, "exclude_modules": []},
+        }
+    )
+    method = config.get_quant_method(MagicMock(spec=LinearBase), "visual.blocks.0.self_attn.qkv")
+    assert isinstance(method, AscendUnquantizedLinearMethod)

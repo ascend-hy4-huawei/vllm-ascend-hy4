@@ -1,0 +1,58 @@
+# 5-sample accuracy smoke only; final-number system instruction, max 512 output tokens.
+# Requires the independently started full-weight server documented in tools/hy4/README.md.
+model_name: /mnt/weight/Hy4-preview-FP8
+model_type: local-chat-completions
+hardware: Ascend950DT A5, TP8 + EP + FlashComm1 + ACLGraph + MTP1, 13-layer MoE prefetch
+serve:
+  served_model_name: hy4
+  base_url: http://127.0.0.1:8000/v1/chat/completions
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  dtype: bfloat16
+  max_model_len: 16384
+  enforce_eager: false
+  max_num_seqs: 8
+  max_num_batched_tokens: 512
+  kv_cache_memory_bytes: 2147483648
+  offload_backend: prefetch
+  offload_group_size: 6
+  offload_num_in_group: 1
+  offload_prefetch_step: 1
+  offload_params:
+  - w13_weight
+  - w2_weight
+  - w13_weight_scale
+  - w2_weight_scale
+  additional_config:
+    weight_nz_mode: 0
+    enable_cpu_binding: false
+    enable_flashcomm1: true
+  compilation_config:
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes:
+    - 8
+    - 16
+  speculative_config:
+    method: mtp
+    num_speculative_tokens: 1
+  timeout: 1800
+  num_concurrent: 2
+num_fewshot: 0
+apply_chat_template: true
+fewshot_as_multiturn: false
+batch_size: 1
+limit: 5
+system_instruction: 'Answer with only the final numerical result in the format ####
+  <number>.'
+gen_kwargs:
+  max_gen_toks: 512
+  temperature: 0
+  chat_template_kwargs:
+    reasoning_effort: no_think
+tasks:
+- name: gsm8k
+  metrics:
+  - name: exact_match,strict-match
+    value: 0.8
+  - name: exact_match,flexible-extract
+    value: 0.8

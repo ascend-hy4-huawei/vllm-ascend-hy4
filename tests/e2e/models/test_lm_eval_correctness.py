@@ -37,6 +37,19 @@ def env_config() -> EnvConfig:
 
 def build_model_args(eval_config, tp_size):
     serve_cfg = eval_config.get("serve", {})
+    if eval_config.get("model_type") == "local-chat-completions":
+        # Reuse an independently validated server for checkpoints that cannot
+        # fit a second in-process copy during accuracy evaluation.
+        return {
+            "model": serve_cfg["served_model_name"],
+            "base_url": serve_cfg["base_url"],
+            "tokenizer_backend": "none",
+            "tokenized_requests": False,
+            "num_concurrent": serve_cfg.get("num_concurrent", 1),
+            "max_retries": 0,
+            "timeout": serve_cfg.get("timeout", 900),
+            "max_length": serve_cfg.get("max_model_len", 4096),
+        }
     trust_remote_code = serve_cfg.get("trust_remote_code", False)
     max_model_len = serve_cfg.get("max_model_len", 4096)
     dtype = serve_cfg.get("dtype", "auto")
@@ -71,11 +84,14 @@ def generate_report(tp_size, eval_config, report_data, report_dir, env_config):
     template = env.get_template("report_template.md")
     model_args = build_model_args(eval_config, tp_size)
 
-    parallel_mode = f"TP{model_args.get('tensor_parallel_size', 1)}"
-    if model_args.get("enable_expert_parallel", False):
+    runtime_args = (
+        eval_config.get("serve", {}) if eval_config.get("model_type") == "local-chat-completions" else model_args
+    )
+    parallel_mode = f"TP{runtime_args.get('tensor_parallel_size', 1)}"
+    if runtime_args.get("enable_expert_parallel", False):
         parallel_mode += " + EP"
 
-    execution_model = f"{'Eager' if model_args.get('enforce_eager', False) else 'ACLGraph'}"
+    execution_model = f"{'Eager' if runtime_args.get('enforce_eager', False) else 'ACLGraph'}"
 
     report_content = template.render(
         vllm_version=env_config.vllm_version,
@@ -125,7 +141,7 @@ def test_lm_eval_correctness_param(config_filename, tp_size, report_dir, env_con
         "limit": eval_config.get("limit", None),
         "batch_size": eval_config.get("batch_size", "auto"),
     }
-    for s in ["num_fewshot", "fewshot_as_multiturn", "apply_chat_template"]:
+    for s in ["num_fewshot", "fewshot_as_multiturn", "apply_chat_template", "gen_kwargs", "system_instruction"]:
         val = eval_config.get(s, None)
         if val is not None:
             eval_params[s] = val

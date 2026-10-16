@@ -584,3 +584,43 @@ def test_c4_cache_spec_accounts_for_packed_key_and_mx_scales():
     )
     assert spec.real_page_size_bytes == 128 * (64 + 4)
     assert spec.page_size_bytes == spec.real_page_size_bytes
+
+
+@pytest.mark.parametrize("rope_at_end", [False, True])
+@pytest.mark.parametrize("neox", [False, True])
+@pytest.mark.parametrize("triton_enabled", [False, True])
+def test_partial_indexer_rope_preserves_checkpoint_layout(rope_at_end, neox, triton_enabled):
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.qk_rope_head_dim = 4
+    backend.head_dim = 8
+    backend.rope_dim_at_end = rope_at_end
+    backend.is_rope_neox_style = neox
+    values = torch.arange(48, dtype=torch.float32).reshape(2, 3, 8)
+    cos = torch.full((2, 4), 0.6)
+    sin = torch.full((2, 4), 0.8)
+
+    def rotate(x, cosine, sine, **kwargs):
+        if x.shape[-1] > 4:
+            return torch.cat([rotate(x[..., :4], cosine, sine), x[..., 4:]], dim=-1)
+        if neox:
+            first, second = x.chunk(2, dim=-1)
+            rotated = torch.cat([-second, first], dim=-1)
+        else:
+            pairs = x.reshape(*x.shape[:-1], -1, 2)
+            rotated = torch.stack([-pairs[..., 1], pairs[..., 0]], dim=-1).flatten(-2)
+        return x * cosine.reshape(2, *([1] * (x.ndim - 2)), 4) + rotated * sine.reshape(2, *([1] * (x.ndim - 2)), 4)
+
+    with (
+        patch("vllm_ascend.attention.indexer.HAS_TRITON", triton_enabled),
+        patch("vllm_ascend.attention.indexer.rope_forward_triton_siso", side_effect=rotate) as triton_rope,
+        patch.object(torch_npu, "npu_rotary_mul", side_effect=rotate),
+        patch.object(torch_npu, "npu_interleave_rope", side_effect=rotate),
+    ):
+        actual = backend._apply_rope(values, cos, sin)
+    if triton_enabled and not rope_at_end:
+        assert triton_rope.call_args.args[0] is values
+    start = 4 if rope_at_end else 0
+    expected = values.clone()
+    expected[..., start : start + 4] = rotate(values[..., start : start + 4], cos, sin)
+    torch.testing.assert_close(actual, expected)

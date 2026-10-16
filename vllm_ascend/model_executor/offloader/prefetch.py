@@ -19,6 +19,7 @@ from vllm.model_executor.offloader.prefetch import (
 from vllm.model_executor.offloader.prefetch import (
     _ModuleOffloader as VllmModuleOffloader,
 )
+from vllm.utils.torch_utils import is_non_overlapping_and_dense
 
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -209,6 +210,21 @@ class _ModuleOffloader(VllmModuleOffloader):
             layer_idx=layer_idx,
         )
         self._wrap_process_weights_for_format_detection()
+
+    def _copy_param_to_static(self, cpu_storage: torch.Tensor, gpu_buffer: torch.Tensor) -> None:
+        # torch_npu materializes a pageable CPU temporary when copying a
+        # transposed weight. Copy matching dense ND storage as a flat view to
+        # preserve pinned memory and permit ACL graph capture.
+        if (
+            not cpu_storage.is_contiguous()
+            and cpu_storage.shape == gpu_buffer.shape
+            and cpu_storage.stride() == gpu_buffer.stride()
+            and is_non_overlapping_and_dense(cpu_storage)
+            and not _is_using_nz_weight(gpu_buffer)
+        ):
+            cpu_storage = cpu_storage.as_strided((cpu_storage.numel(),), (1,))
+            gpu_buffer = gpu_buffer.as_strided((gpu_buffer.numel(),), (1,))
+        gpu_buffer.copy_(cpu_storage, non_blocking=True)
 
     def _capture_static_buffer_formats_from_npu_params(self) -> None:
         """

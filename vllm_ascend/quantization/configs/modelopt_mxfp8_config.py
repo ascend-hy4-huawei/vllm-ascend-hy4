@@ -67,7 +67,9 @@ class AscendModelOptMxFp8Config(ModelOptMxFp8Config):
 
         # Match the compatibility behavior retained by ModelOpt for older
         # checkpoints whose vision modules were not listed in exclude_modules.
-        if any(module_name in prefix for module_name in ("vision_tower", "vision_model", "vit_large_projector")):
+        if any(
+            module_name in prefix for module_name in ("vision_tower", "vision_model", "vit_large_projector", "visual.")
+        ):
             if isinstance(layer, VocabParallelEmbedding):
                 return UnquantizedEmbeddingMethod()
             if isinstance(layer, LinearBase):

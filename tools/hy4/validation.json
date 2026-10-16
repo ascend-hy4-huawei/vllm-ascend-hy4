@@ -1,0 +1,239 @@
+{
+  "date": "2026-10-16",
+  "hardware": "8x Ascend950DT A5, standalone Hy4 after user-authorized GLM stop",
+  "checkpoint": {
+    "model": "/mnt/weight/Hy4-preview-FP8",
+    "architectures": [
+      "HYV4ForCausalLM"
+    ],
+    "shards": 130,
+    "tensors": 2838,
+    "dtype_gib": {
+      "F8_E4M3": 717.3878173828125,
+      "U8": 22.41836929321289,
+      "BF16": 17.957563996315002,
+      "F32": 0.1147218830883503
+    },
+    "group_gib": {
+      "target": 748.062182534486,
+      "mtp": 9.816290020942688
+    },
+    "vision_weights_present": false,
+    "mtp_weights_present": true,
+    "target_weight_lower_bound_gib_per_rank": 93.50777281681076,
+    "budget_gib_per_rank": 86.4,
+    "target_weights_exceed_budget": true
+  },
+  "request_evidence_root": "/workspace/hy4-adaptation",
+  "requests": [
+    {
+      "file": "dummy-graph-requests.json",
+      "sha256": "f3a66a5df35055b466583a758d4561ccfbd82f97d67727968ded23d2972fa1b1",
+      "generation_responses": 2,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "dummy-vl-requests.json",
+      "sha256": "02d3bdbd9ff57a9f74630e7d348eb81e0d6274d2057cdaaca3fe65b6e0e4e2f0",
+      "generation_responses": 4,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "dummy-tp2-flashcomm1-requests.json",
+      "sha256": "58b59f2cadf8097e9ee3382d206559c4c4197696b1fd2b622606944367ccb65e",
+      "generation_responses": 1,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "dummy-mtp-requests.json",
+      "sha256": "d2a765b548431b0d586825581b6fd1909d6ce11daa323ee843e5721c9f91810e",
+      "generation_responses": 1,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "real-three-layer-offload-gate-requests.json",
+      "sha256": "210fca8b5caca437b65b1633d5615fcd844396f8091b3e33def0779626c31674",
+      "generation_responses": 3,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "full-real-requests.json",
+      "sha256": "213c65b921ac6f0c4d27f00fe9f62ab9fe9ebcded5ecc7d18194e56ac024bd8c",
+      "generation_responses": 2,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "full-free-feature-requests.json",
+      "sha256": "bfd69f809a988da7f06145ce1082f549177dc4ba3e672cb2a28d5fab6b9a6afd",
+      "generation_responses": 5,
+      "all_outputs_nonempty": true
+    },
+    {
+      "file": "full-free-capacity-requests.json",
+      "sha256": "f0e2671b708ae468280043cb5fb54d61773ada91f03bcda35893a45f4c1f2e14",
+      "generation_responses": 2,
+      "all_outputs_nonempty": true
+    }
+  ],
+  "cpu_tests": {
+    "ascend_focused": {
+      "passed": 105,
+      "log": "ut-hy4-final-2.log"
+    },
+    "native_vl": {
+      "passed": 53,
+      "skipped": 25,
+      "log": "ut-vl-final.log"
+    },
+    "existing_sfa_mla": {
+      "passed": 248,
+      "log": "ut-sfa-mla-regression.log"
+    },
+    "full_suite_maxfail5": {
+      "passed": 985,
+      "failed": 5,
+      "skipped": 9,
+      "baseline_identical": true,
+      "logs": [
+        "ut-full-2.log",
+        "ut-baseline-full.log"
+      ]
+    },
+    "api_config_additional_regression": {
+      "passed": 1,
+      "file_passed": 5,
+      "log": "ut-eval-config-final-2.log"
+    },
+    "offloader_layout": {
+      "passed": 9,
+      "log": "ut-offloader-flat-copy.log"
+    }
+  },
+  "npu_tests": {
+    "passed": 7,
+    "logs": [
+      "e2e-attention-3.log",
+      "e2e-indexer-long.log",
+      "e2e-prefetch-graph-copy.log"
+    ]
+  },
+  "prefetch_real_slice": {
+    "layers": 3,
+    "experts": 8,
+    "repeated_requests": 3,
+    "max_logprob_difference": 0.0,
+    "offloaded_output_projection_and_gate": true
+  },
+  "sink_aclgraph_benchmark": {
+    "iterations": 200,
+    "measurements": [
+      {
+        "tokens": 1,
+        "heads": 8,
+        "replay_us": 22.409650264307857
+      },
+      {
+        "tokens": 1,
+        "heads": 64,
+        "replay_us": 22.55890052765608
+      },
+      {
+        "tokens": 16,
+        "heads": 8,
+        "replay_us": 23.22165062651038
+      },
+      {
+        "tokens": 16,
+        "heads": 64,
+        "replay_us": 26.80175006389618
+      },
+      {
+        "tokens": 128,
+        "heads": 8,
+        "replay_us": 26.819800259545445
+      },
+      {
+        "tokens": 128,
+        "heads": 64,
+        "replay_us": 39.86184950917959
+      }
+    ]
+  },
+  "full_real_text": {
+    "passed": true,
+    "shared_cpu_offload_log": "full-real-offload-gate.log",
+    "standalone_log": "full-free-feature-gate-2.log",
+    "request_file": "full-free-feature-requests.json",
+    "features": [
+      "TP8",
+      "EP",
+      "FlashComm1",
+      "FULL_DECODE_ONLY ACLGraph",
+      "MTP1"
+    ],
+    "graph_capture_sizes": [
+      8,
+      16
+    ],
+    "graph_memory_gib": 0.48,
+    "offloaded_moe_layers": 13,
+    "weights_gib_per_rank": 83.6211,
+    "prefetch_pool_gb_per_rank": 1.2457,
+    "host_offloaded_gb_per_rank": 16.1942,
+    "kv_cache_bytes_per_rank": 2147483648,
+    "kv_cache_tokens": 22144,
+    "max_model_len": 16384,
+    "max_num_seqs": 8,
+    "long_prompt_tokens": 16030,
+    "latency_s": [
+      7.423422509804368,
+      2.1176685199607164,
+      2.105806770035997,
+      2.868384499801323,
+      5.337530469987541
+    ],
+    "eager_comparison": {
+      "same_text": true,
+      "max_logprob_difference": 0.29040372371673584
+    },
+    "repeated_max_logprob_difference": 0.0,
+    "mtp_smoke_drafted": 11,
+    "mtp_smoke_accepted": 7,
+    "initial_usable_memory_gib_per_rank": 91.07,
+    "long_prompt_is_repetitive": true,
+    "long_prompt_latency_s": 22.811923239845783,
+    "batch8_latency_s": 3.991872339975089,
+    "batch8_all_finite_logprobs": true
+  },
+  "full_real_vl": "checkpoint missing",
+  "capacity_128k_bs16": "Not tested: current 13-layer offload configuration reserves 2 GiB KV, whereas 128k main MLA cache alone needs 10.97 GiB per rank plus indexer/MTP/workspace; requires additional offload or hardware.",
+  "prefetch_graph_regression": {
+    "initial_failure": "EE1016: strided pinned copy creates pageable temporary, graph capture rejects it",
+    "fixed": "Copy matching dense ND storage as flat views; BF16/F8/U8 capture and replay validated",
+    "logs": [
+      "probe-copy-normal.log",
+      "probe-copy-flat.log",
+      "ut-offloader-flat-copy.log",
+      "e2e-prefetch-graph-copy.log"
+    ]
+  },
+  "accuracy_smoke": {
+    "task": "gsm8k",
+    "samples": 5,
+    "num_fewshot": 0,
+    "max_gen_toks": 512,
+    "temperature": 0,
+    "reasoning_effort": "no_think",
+    "system_instruction": "Answer with only the final numerical result in the format #### <number>.",
+    "metrics": {
+      "exact_match,strict-match": 0.8,
+      "exact_match,flexible-extract": 0.8
+    },
+    "failure_reason": "Fifth answer computes 20 but uses boxed format rejected by the standard extractor; no extractor modifications.",
+    "file": "full-real-gsm8k.json",
+    "sha256": "0ffa99d4716d3be541d46911b77ac5f564422c7055ce64992806fbbd296567cb",
+    "log": "full-real-gsm8k-4.log",
+    "config": "tests/e2e/models/configs/Hy4-preview-MXFP8.yaml",
+    "full_accuracy_validated": false
+  }
+}
