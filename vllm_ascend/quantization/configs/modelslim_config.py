@@ -268,6 +268,7 @@ def get_quant_type_for_layer(
     prefix: str,
     packed_modules_mapping: dict[str, Any] | None = None,
     prefix_mapper: Callable[[str], str] | None = None,
+    missing_shards_are_float: bool = False,
 ) -> str | None:
     """Determine the quantization type for a layer.
 
@@ -276,6 +277,8 @@ def get_quant_type_for_layer(
         prefix: The layer prefix.
         packed_modules_mapping: Mapping for packed/fused modules.
         prefix_mapper: Map expanded module names to quantization description keys.
+        missing_shards_are_float: Whether omitted packed shards are floating
+            point, as in HY4's experts-only ModelSlim checkpoints.
 
     Returns:
         The quantization type string (e.g., "W8A8_DYNAMIC").
@@ -300,7 +303,9 @@ def get_quant_type_for_layer(
             # shards fall through to the original dictionary lookup below.
             if shard_key not in quant_description and _is_missing_v_shard(shard_key, quant_description):
                 continue
-            shard_quant_type = quant_description[shard_key]
+            shard_quant_type = (
+                quant_description.get(shard_key, "FLOAT") if missing_shards_are_float else quant_description[shard_key]
+            )
 
             if quant_type is None:
                 quant_type = shard_quant_type
@@ -550,6 +555,16 @@ class AscendModelSlimConfig(QuantizationConfig):
 
     def quant_prefix_mapper(self, model_type: str, prefix: str) -> str:
         self.model_type = model_type
+        if model_type == "hy_v4_mtp" and not self._has_quant_weight(prefix):
+            config = get_current_vllm_config_or_none()
+            model_config = getattr(config, "model_config", None)
+            hf_config = getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+            num_hidden_layers = getattr(hf_config, "num_hidden_layers", None)
+            match = re.match(r"^(model\.)layers\.(\d+)\.(?:mtp_block\.)?(.*)$", prefix)
+            if match is not None and isinstance(num_hidden_layers, int):
+                layer_index = int(match.group(2))
+                if layer_index >= num_hidden_layers:
+                    prefix = f"{match.group(1)}mtp_layers.{layer_index - num_hidden_layers}.{match.group(3)}"
         # Some model paths, e.g. qwen3-vl and qwen3_5_moe MTP drafter,
         # initialize lm_head with prefix="lm_head", while the quant description
         # key is mapped to "language_model.lm_head.weight".
@@ -697,6 +712,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 runtime_prefix,
                 self.packed_modules_mapping,
                 prefix_mapper=lambda name: self.quant_prefix_mapper(model_type, name),
+                missing_shards_are_float=model_type in ("hy_v4", "hy_v4_mtp", "hy_v4_vl"),
             )
 
         if isinstance(layer, LinearBase):
