@@ -2,6 +2,11 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    ModelRegistry.register_model("HYV4ForCausalLM", "vllm_ascend.models.hy_v4.model:AscendHYV4ForCausalLM")
+    ModelRegistry.register_model("HYV4MTP", "vllm_ascend.models.hy_v4.model:AscendHYV4MTP")
+    ModelRegistry.register_model(
+        "HYV4VLForConditionalGeneration", "vllm_ascend.models.hy_v4.vl_model:AscendHYV4VLForConditionalGeneration"
+    )
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration",
         "vllm_ascend.models.gemma4_mm:AscendGemma4ForConditionalGeneration",

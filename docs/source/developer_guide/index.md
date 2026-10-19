@@ -15,6 +15,10 @@ This section is for developers who want to contribute to vLLM Ascend or understa
 
 Explore the design documents covering patch architecture, CPU binding, model runner internals, disaggregated prefill, EPLB, ACL Graph, KV Cache Pool, custom operators, context parallel, quantization, and NPUGraph.
 
+## Model Adaptation
+
+- **[HYV4 and HYV4-VL](hy_v4.md)** — Source requirements, Ascend adapter scope, and validation commands
+
 ## Evaluation
 
 - **[Using EvalScope](evaluation/using_evalscope.md)** — Model evaluation with EvalScope
