@@ -1,9 +1,7 @@
-# HY4 NVIDIA 模块复用与适配运行手册
+# HY4 适配运行手册
 
 本目录交付 vLLM 原生模型补丁、checkpoint 检查工具和 OpenAI API 验证工具。
-Ascend 侧实现位于 `vllm_ascend/patch/worker/patch_hy_v4.py`，复用 NVIDIA 原生模型构造、权重加载、iHC、MoE 和 MTP。
-NPU 补丁接管 attention 与 Indexer；不再为 HY4 在 vLLM-core 增加 NPU 专用的 PluggableLayer 边界。
-核心补丁保留原生 VL 支持、当前 API 兼容及 GPU 参考中的多模态位置修复。
+Ascend 侧实现位于 `vllm_ascend/patch/worker/patch_hy_v4.py`，复用已有 SFA、MoE、量化和 runner。
 完整分析与验证边界见 [REPORT.md](REPORT.md)，部署说明见
 [HY4 MXFP8 / VL 教程](../../docs/source/tutorials/models/Hy4-MXFP8-VL.md)。
 
@@ -24,21 +22,6 @@ uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e /vllm
 将交付仓库中的 Ascend 变更同步至实现目录后再安装。避免通过 `PYTHONPATH` 混用两个 checkout。
 
 ## 检查权重
-
-浮点与量化权重使用同一个模型实现，由 checkpoint 配置选择已有量化后端。
-BF16/FP16 不指定 `--quantization`；ModelOpt MXFP8 由配置自动识别。
-ModelSlim W8A8 使用对应的 `quant_model_description.json`；未量化的投影、共享专家和 dense 层保留浮点方法。
-量化类型仍须有当前硬件支持的加载器和算子，不代表任意 FP8/FP4 格式都可直接运行。
-
-| 权重类型 | 模型与加载路径 | 本轮验证范围 |
-| --- | --- | --- |
-| BF16 / FP16 | NVIDIA 原生模型，`quant_config=None` | 构造、模块复用与 MTP 回归；BF16 dummy 启动通过 |
-| ModelOpt MXFP8 | 同一模型，已有 Ascend MXFP8 Linear / MoE 后端 | 构造及既有量化回归；完整权重需用本轮代码重新验证 |
-| block FP8 | 同一模型，已有 Ascend block FP8 后端 | 构造与已有后端测试；无此格式的 HY4 实权重验证 |
-| ModelSlim W8A8 | 同一模型，已有 Ascend ModelSlim 后端 | 浮点缺省、混合分片校验和 MTP 名字映射回归；无此格式的 HY4 实权重验证 |
-
-`/mnt/weight/Hy4-preview` 是 BF16，`/mnt/weight/Hy4-preview-FP8` 是 ModelOpt MXFP8。
-浮点权重占用更多内存，需要调整 TP 或 CPU 卸载量；这属于部署容量差异。
 
 检查工具只读取 safetensors 头和索引，不会将全部权重载入内存：
 

@@ -1,12 +1,9 @@
-# HY4 NVIDIA 模块复用、浮点与量化适配
+# HY4 MXFP8 与多模态适配
 
 ## 简介
 
 本教程对应当前源码中的 HY4 插件适配，以及 `tools/hy4/vllm.patch` 中的原生 VL 支持。
 本地权重 `/mnt/weight/Hy4-preview-FP8` 是纯文本 `HYV4ForCausalLM`，采用 ModelOpt MXFP8。
-`/mnt/weight/Hy4-preview` 为 BF16，使用同一个 NVIDIA 模型类及 NPU worker 补丁。
-模型实现不按量化格式分叉；checkpoint 配置与已有硬件后端决定各层的权重加载和执行方法。
-FP16、block FP8、ModelSlim W8A8 的兼容性测试范围见 `tools/hy4/README.md`，不能替代对应实权重验证。
 多模态入口为 `HYV4VLForConditionalGeneration`，需要包含视觉编码器与 processor 的完整 checkpoint。
 完整验证记录见仓库 `tools/hy4/REPORT.md`。
 
@@ -27,10 +24,6 @@ FP16、block FP8、ModelSlim W8A8 的兼容性测试范围见 `tools/hy4/README.
 | DCP / VL PCP | 显式不支持 | sink 全局合并、视觉位置切分尚需实现 |
 
 ## 环境准备
-
-NPU 适配集中在 worker 补丁：原生 NVIDIA 构造函数创建投影、gate 和 Indexer，随后接入 Ascend MLA/SFA。
-核心补丁中的 attention 变更仅保留 GPU 参考的稀疏层别名与多模态 RoPE 修复。
-VL 与 MTP 共用原生模块；MTP 使用时间轴 token 位置生成掩码，避免多模态位置使 embedding 多出一维。
 
 本次在现有 Ascend950DT A5 容器中验证：CANN 9.1.0、torch 2.10.0、torch-npu 2.10.0.post4、
 transformers 5.14.1。没有升级 transformers，也没有构建新的 NPU kernel。
@@ -79,8 +72,6 @@ HCCL_HOST_SOCKET_PORT_RANGE=auto \
 ```
 
 CPU 卸载会增加数据传输开销；本次将卸载范围缩小到 13 个 MoE 层。
-BF16 权重不需要量化参数。将模型路径改为 `/mnt/weight/Hy4-preview`，并按浮点权重容量增加卸载层数；
-浮点 MoE 的 `--offload-params` 只列 `w13_weight w2_weight`，不列量化 scale 参数。
 关闭自动 CPU 绑定可避免启动末尾的大规模 NUMA 页迁移。
 请求与性能结果见分析报告；不能把 `Application startup complete` 单独当作验证通过。
 

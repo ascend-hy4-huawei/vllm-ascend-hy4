@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from types import SimpleNamespace
-
 import torch
 from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
-from vllm.models.hy_v4.nvidia import attention as hy_v4_attention
-from vllm.models.hy_v4.nvidia import model as hy_v4_model
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention, Indexer
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -54,11 +50,9 @@ class HeadwiseGate(nn.Module):
 
 
 class AscendHYV4MLAAttention(HYV4MLAAttention):
-    """Reuse NVIDIA's constructor and replace only the NPU attention call."""
+    """Reuse HY4 projections and loaders through the pluggable MLA boundary."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.mla_attn = self._make_mla_attention(**vars(self.mla_attn))
+    indexer_cls = AscendHYV4Indexer
 
     def _resolve_sink_backend(self, kv_cache_dtype):
         # The NPU wrapper validates and selects the real SFA backend below.
@@ -146,14 +140,7 @@ class AscendHYV4MLAAttention(HYV4MLAAttention):
         return self.mla_attn(positions, hidden_states)
 
 
-def _defer_mla_initialization(**kwargs):
-    # NVIDIA builds every projection, gate and indexer first. Keep its MLA
-    # arguments until the subclass attaches the NPU wrapper, so no discarded
-    # attention layer registers an extra KV cache or owns duplicate weights.
-    return SimpleNamespace(**kwargs)
-
-
-hy_v4_attention.Indexer = AscendHYV4Indexer
-hy_v4_attention.MLAAttention = _defer_mla_initialization
-hy_v4_attention.HYV4MLAAttention = AscendHYV4MLAAttention
-hy_v4_model.HYV4MLAAttention = AscendHYV4MLAAttention
+# Keep other models usable on the matching upstream baseline before the native
+# HY4 patch is applied. HY4 itself requires the pluggable boundary in that patch.
+if hasattr(HYV4MLAAttention, "register_oot"):
+    HYV4MLAAttention.register_oot(AscendHYV4MLAAttention)

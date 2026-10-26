@@ -5,14 +5,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
 import torch
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM
 
 from tests.ut.base import TestBase
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -1186,65 +1184,3 @@ class TestGetQuantTypeForLayer(TestBase):
         }
         result = get_quant_type_for_layer(quant_desc, "model.layers.0.mlp.gate_proj", None)
         self.assertEqual(result, "W8A8_DYNAMIC")
-
-
-@pytest.mark.parametrize("model_type", ["hy_v4", "hy_v4_mtp", "hy_v4_vl"])
-def test_hy4_experts_only_quantization_preserves_float_projections(model_type):
-    description = {
-        f"model.layers.1.mlp.experts.0.{projection}.weight": "W8A8_DYNAMIC"
-        for projection in ("gate_proj", "up_proj", "down_proj")
-    }
-    config = AscendModelSlimConfig(description)
-    config.packed_modules_mapping = HYV4ForCausalLM.packed_modules_mapping
-    original_mapping = dict(HYV4ForCausalLM.packed_modules_mapping)
-    hf_config = SimpleNamespace(model_type=model_type, num_hidden_layers=78)
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config))
-    with patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config", return_value=vllm_config):
-        for prefix in (
-            "model.layers.0.self_attn.fused_qkv_a_proj",
-            "model.layers.0.self_attn.kv_b_proj",
-            "model.layers.0.mlp.gate_up_proj",
-            "model.layers.1.mlp.shared_experts.gate_up_proj",
-        ):
-            method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
-            assert isinstance(method, AscendUnquantizedLinearMethod)
-    assert HYV4ForCausalLM.packed_modules_mapping == original_mapping
-    assert (
-        get_quant_type_for_layer(description, "model.layers.1.mlp.experts", config.packed_modules_mapping)
-        == "W8A8_DYNAMIC"
-    )
-
-
-def test_hy4_mtp_quantization_uses_checkpoint_namespace():
-    config = AscendModelSlimConfig(
-        {
-            "model.mtp_layers.0.self_attn.q_a_proj.weight": "W8A8_DYNAMIC",
-            "model.mtp_layers.0.self_attn.kv_a_proj_with_mqa.weight": "W8A8_DYNAMIC",
-        }
-    )
-    config.packed_modules_mapping = HYV4ForCausalLM.packed_modules_mapping
-    hf_config = SimpleNamespace(model_type="hy_v4_mtp", num_hidden_layers=78)
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config))
-    expected = object()
-    with (
-        patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config", return_value=vllm_config),
-        patch(
-            "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config_or_none",
-            return_value=vllm_config,
-        ),
-        patch("vllm_ascend.quantization.configs.modelslim_config.create_scheme_for_layer") as create_scheme,
-        patch("vllm_ascend.quantization.method_adapters.AscendLinearMethod", return_value=expected),
-    ):
-        method = config.get_quant_method(MagicMock(spec=LinearBase), "model.layers.78.self_attn.fused_qkv_a_proj")
-    assert method is expected
-    assert create_scheme.call_args.args[:2] == ("W8A8_DYNAMIC", "model.mtp_layers.0.self_attn.fused_qkv_a_proj")
-
-
-def test_hy4_partial_quantization_of_a_fused_projection_is_rejected():
-    with pytest.raises(ValueError, match="Not all shards"):
-        get_quant_type_for_layer(
-            {"model.layers.0.self_attn.q_a_proj.weight": "W8A8_DYNAMIC"},
-            "model.layers.0.self_attn.fused_qkv_a_proj",
-            HYV4ForCausalLM.packed_modules_mapping,
-            missing_shards_are_float=True,
-        )

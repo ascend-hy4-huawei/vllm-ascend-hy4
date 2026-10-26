@@ -27,11 +27,10 @@ qk_nope/rope 192/64、v_head_dim 256、256 个 routed experts、Top-8、1 个 sh
 
 ## 实现选择
 
-保留 vLLM-core NVIDIA HY4 文本实现，通过 NPU worker patch 复用原生构造与加载流程。
-2026-10-17 改为在 NVIDIA 模块内绑定 NPU attention，移除上一阶段新增的 HY4 PluggableLayer 边界。
-Ascend patch 复用 SFA wrapper、Indexer、MoE 和量化后端；未在 Ascend 插件中新增模型文件，未增加 runner 分支。
+保留当前 vLLM 中较新的 HY4 文本实现，将 MLA 边界改为可由硬件插件替换的 PluggableLayer。
+Ascend patch 复用 SFA wrapper、Indexer、MoE 和 MXFP8 算子；未在 Ascend 插件中新增模型文件，未增加 runner 分支。
 GPU 早期版本仅提取 VL 模型、视觉编码器、processor、配置和对应测试，修复当前 processor/cache API 差异。
-核心补丁保留原生 VL、API 兼容、GPU 参考位置修复和通用 offloader 拷贝方法；NPU 差异留在 Ascend patch。
+原生 MLA 插件边界与 offloader 拷贝方法计划向 vLLM 上游提交；Ascend patch 只负责硬件实现。
 
 - DSA indexer 保留 HY4 的 `[nope, pe]` 排列和 interleaved RoPE；已有模型默认路径不变。
 - SFA 返回 softmax 统计量，按 `sigmoid(LSE - sink)` 缩放输出，实现零 value 的 learnable sink。
@@ -141,7 +140,7 @@ strict-match 与 flexible-extract 均为 0.8（4/5）。第 5 条实际算出正
 
 | 文件 | 内容 |
 | --- | --- |
-| `tools/hy4/vllm.patch` | 原生 VL、GPU 参考位置修复、processor/config/注册与测试，无 NPU 专用 MLA 边界 |
+| `tools/hy4/vllm.patch` | 原生 MLA 插件边界、VL 模型/视觉编码器/processor/config/注册与测试 |
 | `vllm_ascend/patch/worker/patch_hy_v4.py` | Ascend MLA / Indexer 接入、gate、MRoPE、CP 约束 |
 | `vllm_ascend/attention/indexer.py` | HY4 部分 RoPE 布局，保留其他模型 Triton 快速路径 |
 | `vllm_ascend/attention/sfa_v1.py`、`vllm_ascend/ops/attention_sink.py` | sink 的 SFA 统计量处理 |
@@ -149,20 +148,3 @@ strict-match 与 flexible-extract 均为 0.8（4/5）。第 5 条实际算出正
 | `vllm_ascend/model_executor/offloader/prefetch.py` | 转置 pinned ND 权重的图兼容预取拷贝 |
 | `tests/e2e/models/test_lm_eval_correctness.py` | 已启动服务的 API 评估，保留服务实际 TP/EP/执行模式 |
 | `tools/hy4/validation.json` | 实测请求文件校验和、测试统计、微基准与验证边界 |
-
-## 2026-10-17 原生模块复用改造
-
-- NVIDIA 原生构造创建投影、sink、gate、共享 TopK 和 Indexer；NPU 补丁只替换 attention 接入。
-  构造末尾的 MLA 参数先暂存，再构造唯一的 Ascend wrapper，避免遗留 attention 重复注册 KV cache。
-- 同一模型接受 `quant_config=None`、ModelOpt MXFP8、block FP8 或 ModelSlim 配置。
-  沿用各量化后端的能力边界，没有把浮点权重强制量化，也没有增加按量化类型分叉的模型实现。
-- ModelSlim 的 HY4 experts-only 描述允许省略浮点 packed 分片；部分分片量化、部分缺失仍报错。
-  其他模型保留严格缺失检查；MTP 描述映射到 `model.mtp_layers.*`，避免误当成浮点层。
-- 同步 GPU 参考中的二维位置处理，覆盖 attention、Indexer 和 MTP。
-  CPU 回归验证 VL 的三轴位置不会使 MTP embedding 从二维扩为三维。
-- BF16 权重目前已下载完整。新代码的真实 BF16/MXFP8 推理、curl 与 GPQA 验证需独立记录；
-  上文 2026-10-16 的完整模型与精度结果属于上一阶段，不可直接作为本轮验收结果。
-- NPU 默认 Indexer 与 GPU FP8 Indexer 的数值路径仍需精度对照；本轮没有声称逐值等价。
-- 本轮定向回归 209 passed；原生 VL/processor 回归 53 passed、25 skipped。
-  全套 UT 在 `--maxfail=5` 下为 990 passed、9 skipped、5 failed，失败用例与此前基线记录一致。
-  `bash format.sh ci` 全项通过；核心补丁可在干净基线应用，生成的 19 个文件与运行目录一致。
