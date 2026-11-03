@@ -40,7 +40,7 @@ from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
-from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
+from vllm_ascend.ops.triton.rope import rope_forward_triton_siso, rope_partial_inplace
 from vllm_ascend.utils import (
     _round_up,
     enable_dsa_cp,
@@ -303,6 +303,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _apply_rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         rope_dim = self.qk_rope_head_dim
         rope_at_end = getattr(self, "rope_dim_at_end", False)
+        if HAS_TRITON and rope_at_end:
+            # HY4 stores rotary pairs at the end of each head. Rotate that
+            # view in place using the physical head stride, avoiding a copy
+            # of the rotary slice and concatenation with the unchanged prefix.
+            return rope_partial_inplace(
+                x,
+                cos.view(-1, rope_dim),
+                sin.view(-1, rope_dim),
+                rope_dim=rope_dim,
+                rope_offset=x.shape[-1] - rope_dim,
+                is_neox_style=self.is_rope_neox_style,
+            )
         if HAS_TRITON and not rope_at_end:
             return rope_forward_triton_siso(
                 x,

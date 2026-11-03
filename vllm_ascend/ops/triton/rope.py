@@ -740,6 +740,111 @@ def rope_forward_triton_siso(
     return qk
 
 
+def rope_partial_inplace(
+    qk: torch.Tensor,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    *,
+    rope_dim: int,
+    rope_offset: int = 0,
+    is_neox_style: bool = False,
+    cos_sin_cache: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Rotate qk[..., offset:offset+dim] in place and return qk itself.
+
+    Provide either position-selected 2D cos/sin tables [T,R/2] or [T,R]
+    (first R/2 columns hold independent frequencies), OR a cache [P,R]
+    laid out [cos_half, sin_half] and contiguous positions [T].
+
+    No contiguous(), clone(), cat(), host copies or new Triton kernel.
+    This intentionally rejects unsupported layouts rather than silently copying.
+    It changes the full input storage in place; callers must accept this alias
+    contract. Its return value is the full original [T,H,D] tensor.
+    """
+    if qk.ndim != 3 or qk.device.type != "npu":
+        raise ValueError("qk must be an NPU tensor [T,H,D]")
+    tokens, heads, width = qk.shape
+    if heads <= 0 or rope_dim <= 0 or rope_dim % 2:
+        raise ValueError("heads must be positive; rope_dim must be positive and even")
+    if rope_offset < 0 or rope_offset + rope_dim > width:
+        raise ValueError("rotary segment must be within each head")
+    if qk.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError("qk must be float32, float16 or bfloat16")
+    if qk.stride(2) != 1:
+        raise ValueError("last-dimension stride must be 1")
+    if heads > 1 and qk.stride(1) < width:
+        raise ValueError("overlapping or expanded heads are unsupported")
+    extent = (heads - 1) * qk.stride(1) + width
+    if tokens > 1 and qk.stride(0) < extent:
+        raise ValueError("overlapping or expanded token rows are unsupported")
+
+    use_cache = cos_sin_cache is not None or positions is not None
+    if use_cache:
+        if cos is not None or sin is not None or cos_sin_cache is None or positions is None:
+            raise ValueError("provide cache+positions OR cos+sin, not both")
+        if (
+            cos_sin_cache.ndim != 2
+            or cos_sin_cache.shape[1] < rope_dim
+            or cos_sin_cache.stride(1) != 1
+            or cos_sin_cache.device != qk.device
+            or not cos_sin_cache.is_floating_point()
+        ):
+            raise ValueError("cache must be a same-device floating table [P,R] with contiguous columns")
+        if (
+            positions.ndim != 1
+            or positions.shape[0] != tokens
+            or positions.stride(0) != 1
+            or positions.device != qk.device
+            or positions.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("positions must be a same-device contiguous int32/int64 vector [T]")
+        # Positions must be within cache bounds. Caller guarantees this, avoiding
+        # device->host reductions/synchronization in the forward path.
+    else:
+        for name, table in (("cos", cos), ("sin", sin)):
+            if (
+                table is None
+                or table.ndim != 2
+                or table.shape[0] != tokens
+                or table.shape[1] < rope_dim // 2
+                or table.stride(1) != 1
+                or table.device != qk.device
+                or not table.is_floating_point()
+            ):
+                raise ValueError(f"{name} must be a same-device floating [T,R/2] or [T,R] table")
+    if tokens == 0:
+        return qk
+    cores = get_vectorcore_num()
+    if cores <= 0:
+        raise RuntimeError("call init_device_properties_triton() during worker setup first")
+
+    # This basic slice is a view: its data_ptr includes the storage offset.
+    rotary = qk[..., rope_offset : rope_offset + rope_dim]
+    padded_heads = triton.next_power_of_2(heads)
+    _triton_rope_siso[(min(tokens, cores),)](
+        rotary,
+        rotary.stride(0),
+        None if use_cache else cos,
+        None if use_cache else cos.stride(0),
+        None if use_cache else sin,
+        None if use_cache else sin.stride(0),
+        cos_sin_cache if use_cache else None,
+        cos_sin_cache.stride(0) if use_cache else None,
+        positions if use_cache else None,
+        tokens,
+        heads,
+        rotary.stride(1),  # kernel's hd = physical head stride (HY4: 128).
+        rope_dim,
+        padded_heads,
+        triton.next_power_of_2(rope_dim),
+        BLOCK_SIZE=padded_heads,
+        IS_NEOX_STYLE=is_neox_style,
+        USE_COS_SIN=use_cache,
+    )
+    return qk
+
+
 def _rope_forward_triton_fp8(
     q: torch.Tensor,
     k: torch.Tensor,
