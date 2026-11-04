@@ -18,6 +18,158 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 
 
+class TestSwigluMxQuantIntegration(TestBase):
+    def _make_scheme(self, group_size=32):
+        module = "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8"
+        config = create_mock_vllm_config()
+        config.quant_config.quant_description = {"group_size": group_size}
+        with (
+            patch(f"{module}.get_current_vllm_config", return_value=config),
+            patch(f"{module}.get_ascend_config", return_value=create_mock_ascend_config()),
+        ):
+            return AscendW8A8MXFP8DynamicFusedMoEMethod()
+
+    def setUp(self):
+        self.mlp_input = SimpleNamespace(swiglu_limit=10.0)
+        module = "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8"
+        self.npu = self.enterContext(patch(f"{module}.torch_npu"))
+        self.hardware = self.enterContext(patch(f"{module}.is_950", return_value=True))
+        self.scale_alg = self.enterContext(patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=1))
+        self.scheme = self._make_scheme()
+        self.hardware.reset_mock()
+        self.scale_alg.reset_mock()
+        self.scheme.apply_gmm1 = Mock()
+        self.scheme.apply_act_quant = Mock(return_value=("fallback_output", "fallback_scale"))
+
+    def test_fusion_preserves_input_and_runtime_scale_algorithm(self):
+        # The runtime override must win over the algorithm stored at init.
+        self.scheme.dynamic_mx_quant_scale_alg = 0
+        for rows in (8, 256, 512, 2048, 16384):
+            for algorithm in (0, 1):
+                with self.subTest(rows=rows, scale_alg=algorithm):
+                    hidden = torch.full((rows, 4096), 12.0, dtype=torch.bfloat16)
+                    self.scheme.apply_gmm1.return_value = hidden
+                    self.scale_alg.return_value = algorithm
+                    payload = torch.empty((rows, 2048), dtype=torch.float8_e4m3fn)
+                    scale = torch.zeros((rows, 64), dtype=torch.uint8)
+                    self.npu.npu_swiglu_mx_quant.return_value = payload, scale
+
+                    output, output_scale = self.scheme.apply_gmm1_act_quant(self.mlp_input)
+
+                    self.assertIs(output, payload)
+                    torch.testing.assert_close(output_scale, scale.reshape(rows, 32, 2))
+                    self.assertIs(self.npu.npu_swiglu_mx_quant.call_args.args[0], hidden)
+                    self.assertEqual(
+                        self.npu.npu_swiglu_mx_quant.call_args.kwargs,
+                        dict(
+                            activate_left=True,
+                            swiglu_mode=2,
+                            clamp_limit=10.0,
+                            glu_alpha=1.0,
+                            glu_bias=0.0,
+                            dst_type=292,
+                            scale_alg=algorithm,
+                        ),
+                    )
+                    # Fusion owns clipping; do not modify GMM1 output first.
+                    self.assertTrue(torch.all(hidden == 12.0))
+        self.npu.npu_swiglu.assert_not_called()
+        self.scheme.apply_act_quant.assert_not_called()
+        self.hardware.assert_not_called()
+        self.assertEqual(self.scale_alg.call_count, 10)
+
+    def test_unsupported_inputs_keep_original_clipping_and_quantization(self):
+        cases = (
+            ("hardware", (8, 4096), torch.bfloat16, 10.0, 32, False, True, 1),
+            ("missing_op", (8, 4096), torch.bfloat16, 10.0, 32, True, False, 1),
+            ("dtype", (8, 4096), torch.float16, 10.0, 32, True, True, 1),
+            ("width", (8, 2048), torch.bfloat16, 10.0, 32, True, True, 1),
+            ("empty", (0, 4096), torch.bfloat16, 10.0, 32, True, True, 1),
+            ("rank", (2, 4, 4096), torch.bfloat16, 10.0, 32, True, True, 1),
+            ("stride", (8, 4096), torch.bfloat16, 10.0, 32, True, True, 1),
+            ("clamp", (8, 4096), torch.bfloat16, 6.0, 32, True, True, 1),
+            ("no_clamp", (8, 4096), torch.bfloat16, 0.0, 32, True, True, 1),
+            ("group", (8, 4096), torch.bfloat16, 10.0, 64, True, True, 1),
+            ("algorithm", (8, 4096), torch.bfloat16, 10.0, 32, True, True, 2),
+        )
+        fused_op = self.npu.npu_swiglu_mx_quant
+        for name, shape, dtype, limit, group_size, hardware, available, algorithm in cases:
+            with self.subTest(case=name):
+                hidden = torch.full(shape, 12.0, dtype=dtype)
+                if name == "stride":
+                    hidden = torch.full((shape[0], shape[1] * 2), 12.0, dtype=dtype)[:, ::2]
+                gate, up = hidden.chunk(2, dim=-1)
+                up.fill_(-12.0)
+                reference = hidden.clone()
+                if limit > 0:
+                    ref_gate, ref_up = reference.chunk(2, dim=-1)
+                    ref_gate.clamp_(max=limit)
+                    ref_up.clamp_(min=-limit, max=limit)
+                self.mlp_input.swiglu_limit = limit
+                self.hardware.return_value = hardware
+                self.scale_alg.return_value = algorithm
+                self.npu.npu_swiglu_mx_quant = fused_op if available else None
+                self.scheme = self._make_scheme(group_size)
+                self.scheme.apply_gmm1 = Mock(return_value=hidden)
+                self.scheme.apply_act_quant = Mock(return_value=("fallback_output", "fallback_scale"))
+                fused_op.reset_mock()
+                self.npu.npu_swiglu.reset_mock()
+                self.scheme.apply_act_quant.reset_mock()
+
+                output = self.scheme.apply_gmm1_act_quant(self.mlp_input)
+
+                self.assertEqual(output, ("fallback_output", "fallback_scale"))
+                fused_op.assert_not_called()
+                self.npu.npu_swiglu.assert_called_once()
+                self.assertIs(self.npu.npu_swiglu.call_args.args[0], hidden)
+                torch.testing.assert_close(hidden, reference)
+                self.scheme.apply_act_quant.assert_called_once_with(
+                    self.mlp_input, self.npu.npu_swiglu.return_value, scale_alg=algorithm
+                )
+
+    def test_runtime_ceil_override_without_clamp_uses_split_path(self):
+        self.scheme.dynamic_mx_quant_scale_alg = 0
+        self.mlp_input.swiglu_limit = 0.0
+        self.scheme.apply_gmm1.return_value = torch.zeros((8, 4096), dtype=torch.bfloat16)
+        self.scheme.apply_gmm1_act_quant(self.mlp_input)
+        self.scheme.apply_gmm1.assert_called_once_with(self.mlp_input)
+        self.scheme.apply_act_quant.assert_called_once_with(
+            self.mlp_input, self.npu.npu_swiglu.return_value, scale_alg=1
+        )
+        self.scale_alg.assert_called_once_with()
+        self.npu.npu_grouped_matmul_swiglu_quant_v2.assert_not_called()
+
+    def test_fallback_reuses_resolved_scale_algorithm(self):
+        self.mlp_input.swiglu_limit = 6.0
+        self.scheme.apply_gmm1.return_value = torch.zeros((8, 4096), dtype=torch.bfloat16)
+        self.npu.npu_dynamic_mx_quant.return_value = (
+            torch.empty((8, 2048), dtype=torch.float8_e4m3fn),
+            torch.zeros((8, 64), dtype=torch.uint8),
+        )
+        del self.scheme.apply_act_quant
+        self.scheme.apply_gmm1_act_quant(self.mlp_input)
+        self.scale_alg.assert_called_once_with()
+        self.assertEqual(self.npu.npu_dynamic_mx_quant.call_args.kwargs["scale_alg"], 1)
+
+    def test_standalone_act_quant_still_resolves_scale_algorithm(self):
+        self.scale_alg.return_value = 0
+        self.npu.npu_dynamic_mx_quant.return_value = (
+            torch.empty((8, 2048), dtype=torch.float8_e4m3fn),
+            torch.zeros((8, 64), dtype=torch.uint8),
+        )
+        del self.scheme.apply_act_quant
+        self.scheme.apply_act_quant(self.mlp_input, torch.zeros((8, 2048), dtype=torch.bfloat16))
+        self.scale_alg.assert_called_once_with()
+        self.assertEqual(self.npu.npu_dynamic_mx_quant.call_args.kwargs["scale_alg"], 0)
+
+    def test_fused_runtime_errors_are_not_silently_swallowed(self):
+        self.scheme.apply_gmm1.return_value = torch.empty((8, 4096), dtype=torch.bfloat16)
+        self.npu.npu_swiglu_mx_quant.side_effect = RuntimeError("incompatible runtime")
+        with self.assertRaisesRegex(RuntimeError, "incompatible runtime"):
+            self.scheme.apply_gmm1_act_quant(self.mlp_input)
+        self.scheme.apply_act_quant.assert_not_called()
+
+
 class TestAscendW8A8MXFP8LinearMethod(TestBase):
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     def setUp(self, mock_vllm):

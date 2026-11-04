@@ -27,6 +27,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
@@ -51,6 +52,9 @@ from ..registry import register_scheme
 
 MXFP8_SCALE_BIAS = 127
 MXFP8_SCALE_NAN = 255
+# Mode and dtype values verified with the HY4 950DT torch_npu runtime.
+SWIGLU_MX_QUANT_CLAMP_MODE = 2
+SWIGLU_MX_QUANT_E4M3_DST_TYPE = 292
 
 
 def dequantize_mxfp8(weight: torch.Tensor, scale: torch.Tensor, group_size: int, dtype: torch.dtype) -> torch.Tensor:
@@ -344,6 +348,17 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self.dynamic_eplb = False if vllm_config.use_v2_model_runner else ascend_config.eplb_config.dynamic_eplb
         self.use_expert_weight_list = self.dynamic_eplb or (
             vllm_config.use_v2_model_runner is True and vllm_config.parallel_config.enable_eplb is True
+        )
+        # Hardware, runtime entry point and quantization format are fixed for
+        # this instance. Only input metadata and scale overrides vary per call.
+        swiglu_mx_quant = getattr(torch_npu, "npu_swiglu_mx_quant", None)
+        self._swiglu_mx_quant = (
+            swiglu_mx_quant
+            if is_950()
+            and callable(swiglu_mx_quant)
+            and self.group_size == 32
+            and self.act_quant_type == torch.float8_e4m3fn
+            else None
         )
 
     @staticmethod
@@ -670,15 +685,42 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         return [getattr(layer, name)]
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
-        if mlp_compute_input.swiglu_limit > 0 or self.dynamic_mx_quant_scale_alg == 1:
-            # The fused operator supports neither clipping nor ceil MX scales.
+        scale_alg = get_dynamic_mx_quant_scale_alg()
+        limit = mlp_compute_input.swiglu_limit
+        if limit > 0 or scale_alg == 1:
+            # GMM fusion does not support clipping or ceil MX scales. Keep
+            # GMM1 separate and fuse the following activation/quantization.
             hidden_states = self.apply_gmm1(mlp_compute_input)
-            if mlp_compute_input.swiglu_limit > 0:
+            # Initially enable only the BF16/block32 HY4 layout and clamp
+            # semantics covered by the 950DT equivalence benchmark.
+            if (
+                self._swiglu_mx_quant is not None
+                and limit == 10.0
+                and scale_alg in (0, 1)
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.ndim == 2
+                and hidden_states.shape[0] > 0
+                and hidden_states.shape[1] == 4096
+                and hidden_states.is_contiguous()
+            ):
+                hidden_states, dynamic_scale = self._swiglu_mx_quant(
+                    hidden_states,
+                    activate_left=True,
+                    swiglu_mode=SWIGLU_MX_QUANT_CLAMP_MODE,
+                    clamp_limit=limit,
+                    glu_alpha=1.0,
+                    glu_bias=0.0,
+                    dst_type=SWIGLU_MX_QUANT_E4M3_DST_TYPE,
+                    scale_alg=scale_alg,
+                )
+                return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
+
+            if limit > 0:
                 gate, up = hidden_states.chunk(2, dim=-1)
-                gate.clamp_(max=mlp_compute_input.swiglu_limit)
-                up.clamp_(min=-mlp_compute_input.swiglu_limit, max=mlp_compute_input.swiglu_limit)
+                gate.clamp_(max=limit)
+                up.clamp_(min=-limit, max=limit)
             hidden_states = torch_npu.npu_swiglu(hidden_states)
-            return self.apply_act_quant(mlp_compute_input, hidden_states)
+            return self.apply_act_quant(mlp_compute_input, hidden_states, scale_alg=scale_alg)
 
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
@@ -725,9 +767,13 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states
 
-    def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
+    def apply_act_quant(
+        self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor, *, scale_alg: int | None = None
+    ):
+        if scale_alg is None:
+            scale_alg = get_dynamic_mx_quant_scale_alg()
         hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-            hidden_states, dst_type=self.act_quant_type, scale_alg=get_dynamic_mx_quant_scale_alg()
+            hidden_states, dst_type=self.act_quant_type, scale_alg=scale_alg
         )
         return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 
