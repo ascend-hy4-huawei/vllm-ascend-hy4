@@ -299,6 +299,22 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 k_li_scale.view(-1, *scale_per_token),
             )
 
+    def _apply_rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        rope_dim = self.qk_rope_head_dim
+        if HAS_TRITON:
+            return rope_forward_triton_siso(
+                x,
+                cos.view(-1, rope_dim),
+                sin.view(-1, rope_dim),
+                rope_dim=rope_dim,
+                is_neox_style=self.is_rope_neox_style,
+            )
+        pe, nope = x.split([rope_dim, self.head_dim - rope_dim], dim=-1)
+        cos = cos.view(-1, 1, 1, rope_dim)
+        sin = sin.view(-1, 1, 1, rope_dim)
+        pe = torch_npu.npu_rotary_mul(pe.unsqueeze(2), cos, sin).squeeze(2)
+        return torch.cat([pe, nope], dim=-1)
+
     def forward_k(
         self,
         hidden_states: torch.Tensor,
@@ -323,25 +339,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
-        if HAS_TRITON:
-            cos = cos.view(-1, self.qk_rope_head_dim)
-            sin = sin.view(-1, self.qk_rope_head_dim)
-            k_li = rope_forward_triton_siso(
-                k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        else:
-            k_li_pe, k_li_nope = torch.split(
-                k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            cos = cos.view(-1, 1, 1, self.qk_rope_head_dim)
-            sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-
-            k_li_pe = k_li_pe.unsqueeze(2)
-            k_li_pe = torch_npu.npu_rotary_mul(k_li_pe, cos, sin)
-            k_li_pe = k_li_pe.squeeze(2)
-
-            k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
+        k_li = self._apply_rope(k_li, cos, sin)
 
         if self.enable_sparse_li_quant:
             k_li, k_li_scale = self._quantize_li_tensor(k_li)
@@ -471,19 +469,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if HAS_TRITON:
-            q_li = rope_forward_triton_siso(
-                q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        else:
-            q_li_pe, q_li_nope = torch.split(
-                q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            q_li_pe = q_li_pe.unsqueeze(2)
-            q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
-            q_li_pe = q_li_pe.squeeze(2)
-            q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
+        q_li = self._apply_rope(q_li, cos, sin)
 
         q_li_scale = None
         q_li_shape_ori = None
@@ -533,6 +519,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.mrope_parameters = getattr(vllm_config.model_config.hf_text_config, "rope_parameters", None)
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         scheduler_config = vllm_config.scheduler_config
@@ -1049,10 +1036,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 buffer_key,
             )
         self._mask_lim_slot_mapping(common_attn_metadata, slot_mapping, buffer_key)
-        input_positions = common_attn_metadata.positions[:num_input_tokens].long()
+        rotary_positions = common_attn_metadata.positions
+        mrope_positions = getattr(common_attn_metadata, "rotary_positions", None)
+        if rotary_positions.ndim == 1 and isinstance(mrope_positions, torch.Tensor):
+            rotary_positions = mrope_positions
+        input_positions = rotary_positions[..., :num_input_tokens].long()
         block_size = self.kernel_block_size
 
-        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope)
+        rope_kwargs = {"rope_parameters": self.mrope_parameters} if input_positions.ndim == 2 else {}
+        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, **rope_kwargs)
         cos = cos[:num_input_tokens]
         sin = sin[:num_input_tokens]
         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]

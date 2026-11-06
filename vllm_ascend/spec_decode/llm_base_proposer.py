@@ -1220,6 +1220,11 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         common_attn_metadata.num_input_tokens = num_input_tokens
 
         self._pad_draft_buffers(num_tokens, num_input_tokens)
+        if self.uses_mrope:
+            # First-pass positions were sliced before DP/graph padding. SFA
+            # must build RoPE for the same rows consumed by the draft model.
+            common_attn_metadata.rotary_positions = self._get_positions(num_input_tokens)
+            common_attn_metadata.slot_mapping[num_tokens:num_input_tokens].fill_(-1)
         multi_steps_attn_metadata, attn_metadata_i = self.build_draft_attn_metadata(
             common_attn_metadata, num_input_tokens, num_tokens
         )
@@ -1833,6 +1838,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
 
             # copy inputs to buffer for cudagraph
             self._set_positions(num_tokens, target_positions)
+            if self.uses_mrope and hasattr(cad, "rotary_positions"):
+                cad.rotary_positions = self._get_positions(num_tokens)
             self.hidden_states[:num_tokens] = target_hidden_states.view(num_tokens, -1)
 
             return num_tokens, token_indices_to_sample, cad, long_seq_args
@@ -2069,6 +2076,12 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         # Increment the sequence lengths.
         if advance_draft_positions:
             common_attn_metadata.seq_lens[:batch_size] += 1
+            common_attn_metadata.max_seq_len = min(common_attn_metadata.max_seq_len + 1, self.max_model_len)
+            upper_bound = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+            if upper_bound is not None:
+                # Keep each merged step's host bound independent, like its
+                # device lengths, without synchronizing rejection counts.
+                common_attn_metadata.seq_lens_cpu_upper_bound = upper_bound + 1
         # For the requests that exceed the max model length, we set the
         # sequence length to 1 to minimize their overheads in attention.
         exceeds_mask = common_attn_metadata.seq_lens[:batch_size] > self.max_model_len
@@ -2088,6 +2101,12 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 common_attn_metadata.num_computed_tokens_cpu[:batch_size] += 1
         if self.uses_mrope:
             common_attn_metadata.positions[:batch_size].copy_(clamped_positions[0])
+            if hasattr(common_attn_metadata, "rotary_positions"):
+                # Merged MTP keeps the first forward's padded input width in
+                # later steps, even though only one token per request is live.
+                # SFA needs a RoPE row for every input row; keep each step's
+                # positions independent from the first pass and other steps.
+                common_attn_metadata.rotary_positions = F.pad(clamped_positions, (0, input_batch_size - batch_size))
         else:
             common_attn_metadata.positions[:batch_size].copy_(clamped_positions)
 
@@ -2365,13 +2384,18 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             slot_mapping=common_attn_metadata.slot_mapping,
             actual_seq_lengths_q=self.runner.actual_seq_lengths_q,
             positions=common_attn_metadata.positions[token_indices],
+            rotary_positions=(
+                common_attn_metadata.rotary_positions[:, token_indices]
+                if common_attn_metadata.rotary_positions is not None
+                else None
+            ),
             positions_cpu=common_attn_metadata.positions_cpu[token_indices]
             if common_attn_metadata.positions_cpu is not None
             else None,
             attn_state=self.runner.attn_state,
             decode_token_per_req=self.runner.decode_token_per_req,
             is_prefilling=common_attn_metadata.is_prefilling,
-            max_seq_len=0,
+            max_seq_len=new_seq_lens_cpu.max().item(),
             req_topk_buffer_slots=common_attn_metadata.req_topk_buffer_slots,
             req_topk_buffer_active=common_attn_metadata.req_topk_buffer_active,
             offload_dummy=common_attn_metadata.offload_dummy,
@@ -2461,6 +2485,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             block_table_tensor=common_attn_metadata.block_table_tensor,
             slot_mapping=common_attn_metadata.slot_mapping,
             positions=common_attn_metadata.positions,
+            rotary_positions=getattr(common_attn_metadata, "rotary_positions", None),
             positions_cpu=common_attn_metadata.positions_cpu,
             attn_state=self.runner.attn_state,
             decode_token_per_req=self.runner.decode_token_per_req,
@@ -2468,7 +2493,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             _num_computed_tokens_cpu=common_attn_metadata._num_computed_tokens_cpu,
             seq_lens=common_attn_metadata.seq_lens,
             is_prefilling=common_attn_metadata.is_prefilling,
-            max_seq_len=0,
+            max_seq_len=common_attn_metadata.max_seq_len,
             req_topk_buffer_slots=common_attn_metadata.req_topk_buffer_slots,
             req_topk_buffer_active=common_attn_metadata.req_topk_buffer_active,
             offload_dummy=common_attn_metadata.offload_dummy,
@@ -2646,9 +2671,18 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         num_actual_tokens: int,
         num_input_tokens: int,
     ) -> None:
-        if not hasattr(self, "_per_group_block_table_buffers"):
-            return
         if num_input_tokens <= num_actual_tokens:
+            return
+        if not hasattr(self, "_per_group_block_table_buffers"):
+            if self.uses_mrope:
+                # Reused buffers can retain valid positions and embeddings
+                # from a larger batch. Padded tokens never write KV entries.
+                self._get_positions(num_input_tokens)[..., num_actual_tokens:].zero_()
+                self.input_ids[num_actual_tokens:num_input_tokens].zero_()
+                if self.pass_hidden_states_to_model:
+                    self.hidden_states[num_actual_tokens:num_input_tokens].zero_()
+                if self.supports_mm_inputs:
+                    self.inputs_embeds[num_actual_tokens:num_input_tokens].zero_()
             return
         self.input_ids[num_actual_tokens:num_input_tokens].fill_(self.parallel_drafting_token_id)
         self.positions[num_actual_tokens:num_input_tokens].fill_(0)

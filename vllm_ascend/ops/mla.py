@@ -29,7 +29,7 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
+from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
@@ -193,6 +193,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # both layernorms as extra args, so this flag has no effect here and is
         # accepted for signature compatibility only.
         fuse_qkv_rmsnorm: bool = False,
+        attn_backend: type[AttentionBackend] | None = None,
     ) -> None:
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
@@ -224,6 +225,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # MLAAttention class.
         self.mla_attn = AscendMLAAttention(
             num_heads=num_heads,
+            attn_backend=attn_backend,
             scale=scale,
             qk_nope_head_dim=self.qk_nope_head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,

@@ -92,6 +92,8 @@ class AscendFp8Config(Fp8Config):
             return AscendUnquantizedFusedMoEMethod(layer.moe_config, tid2eid)
 
         self._verify_block_quantization()
+        if is_moe and self.store_dtype == "mxfp4":
+            raise NotImplementedError("Packed MXFP4 experts cannot use the Ascend block-wise FP8 MoE loader.")
         logger.info_once("Using the vLLM Ascend block-wise fp8 Quantization now!")
 
         if is_linear:
