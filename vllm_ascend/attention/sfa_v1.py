@@ -55,7 +55,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_KV_CACHE_TUPLE_LEN,
     OFFLOAD_V_CACHE_NPU_INDEX,
 )
-from vllm_ascend.ops.attention_sink import apply_attention_sink
+from vllm_ascend.ops.attention_sink import apply_attention_sink, apply_hy4_output_gate_
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -2140,7 +2140,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
         if gate_hidden_states is not None:
             assert self.g_proj is not None
-            attn_output.mul_(torch.sigmoid(self.g_proj(gate_hidden_states.contiguous())[0]))
+            gates = self.g_proj(gate_hidden_states.contiguous())[0]
+            apply_hy4_output_gate_(attn_output, gates)
         if input_is_sequence_parallel:
             self._finalize_sequence_parallel_o_proj(
                 attn_output,
