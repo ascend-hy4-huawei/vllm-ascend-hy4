@@ -9,7 +9,6 @@ from transformers import PreTrainedConfig
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -17,23 +16,56 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, AscendUnquantizedFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, dispose_tensor, maybe_trans_nz_with_scale
 
+from .precision import HYV4SiluAndMul, mxfp8_silu_and_mul, silu_and_mul
+
 logger = init_logger(__name__)
+
+
+class HYV4UnquantizedExpertMethod(AscendUnquantizedFusedMoEMethod):
+    """Keep MTP's unquantized experts on the same activation as CUDA."""
+
+    def __init__(self, method: AscendUnquantizedFusedMoEMethod):
+        self.__dict__.update(vars(method))
+
+    def supports_fused_activation(self, activation) -> bool:
+        return getattr(activation, "value", activation) == "silu"
+
+    def apply_gmm1_act_quant(self, mlp_compute_input):
+        hidden_states = self.apply_gmm1(mlp_compute_input)
+        hidden_states = silu_and_mul(hidden_states, mlp_compute_input.swiglu_limit)
+        return self.apply_act_quant(mlp_compute_input, hidden_states)
 
 
 class HYV4MXFP8ExpertMethod(AscendW8A8MXFP8DynamicFusedMoEMethod):
     """Reuse expert kernels with HY4's staged activation and weight layout."""
 
-    # The common MLP pipeline already implements clamp -> SwiGLU -> explicit
-    # quantization. Select it instead of the fixed-rule fused activation.
-    fused_activations = frozenset()
+    # Preserve the selected CUDA activation expression before the explicit
+    # MXFP8 quantizer, rather than substituting a fused activation/quantizer.
+    fused_activations = frozenset({"silu"})
 
     def __init__(self, scheme: AscendW8A8MXFP8DynamicFusedMoEMethod):
         self.__dict__.update(vars(scheme))
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(get_current_vllm_config())
+
+    def apply_gmm1_act_quant(self, mlp_compute_input):
+        hidden_states = self.apply_gmm1(mlp_compute_input)
+        hidden_states = mxfp8_silu_and_mul(hidden_states, mlp_compute_input.swiglu_limit)
+        return self.apply_act_quant(mlp_compute_input, hidden_states)
+
+    def apply_act_quant(self, mlp_compute_input, hidden_states):
+        hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+            hidden_states,
+            dst_type=self.act_quant_type,
+            scale_alg=self.dynamic_mx_quant_scale_alg,
+        )
+        return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 
     def process_weights_after_loading(self, layer):
         if self.dynamic_mx_quant_scale_alg == 0:
@@ -87,6 +119,19 @@ class HYV4MXFP8ExpertMethod(AscendW8A8MXFP8DynamicFusedMoEMethod):
         layer._mxfp8_transformed = True
 
 
+class HYV4RoutedExperts(AscendRoutedExperts):
+    """Install HY4 precision before the runner caches its communication dtype."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        adapter = self.quant_method
+        scheme = getattr(adapter, "quant_method", None)
+        if type(scheme) is AscendW8A8MXFP8DynamicFusedMoEMethod:
+            adapter.quant_method = HYV4MXFP8ExpertMethod(scheme)
+        elif type(adapter) is AscendUnquantizedFusedMoEMethod:
+            self.quant_method = HYV4UnquantizedExpertMethod(adapter)
+
+
 class HYV4FeedForward(nn.Module):
     """Dense SwiGLU feed-forward block.
 
@@ -122,7 +167,7 @@ class HYV4FeedForward(nn.Module):
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = HYV4SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
@@ -227,11 +272,8 @@ class HYV4MoEFused(nn.Module):
             e_score_correction_bias=self.expert_bias,
             shared_experts=self.shared_experts,
             swiglu_limit=moe_swiglu_limit,
+            routed_experts_cls=HYV4RoutedExperts,
         )
-        adapter = self.experts.routed_experts.quant_method
-        scheme = getattr(adapter, "quant_method", None)
-        if type(scheme) is AscendW8A8MXFP8DynamicFusedMoEMethod:
-            adapter.quant_method = HYV4MXFP8ExpertMethod(scheme)
         self.prefix = prefix
         if use_swiglu_clamp:
             logger.debug_once(
@@ -248,5 +290,17 @@ class HYV4MoEFused(nn.Module):
         # and emits fp32 logits, so no explicit upcast is needed here.
         router_logits, _ = self.gate(hidden_states)
 
-        final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        moe_comm_type = _EXTRA_CTX.moe_comm_type
+        if moe_comm_type == MoECommType.FUSED_MC2:
+            # Monolithic MC2 owns its activation and bypasses the model's
+            # rounding hook. Keep MC2 dispatch/combine with a staged MLP.
+            moe_comm_method = _EXTRA_CTX.moe_comm_method
+            _EXTRA_CTX.moe_comm_type = MoECommType.MC2
+            try:
+                final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
+            finally:
+                _EXTRA_CTX.moe_comm_type = moe_comm_type
+                _EXTRA_CTX.moe_comm_method = moe_comm_method
+        else:
+            final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
         return final_hidden_states.view(orig_shape)
