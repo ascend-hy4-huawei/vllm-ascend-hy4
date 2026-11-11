@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import torch
 from torch import nn
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, set_current_vllm_config
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
@@ -31,6 +31,7 @@ from vllm_ascend.quantization.configs.fp8_config import AscendFp8Config
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
 _HYV4_MTP_LOAD_WEIGHTS = hy_mtp.HYV4MTP.load_weights
+_HYV4_LOAD_WEIGHTS = hy_model.HYV4ForCausalLM.load_weights
 _HYV4_CREATE_MTP_QUANT_CONFIG = hy_mtp._create_mtp_quant_config
 _HYV4_MTP_FORWARD = hy_mtp.HYV4MultiTokenPredictor.forward
 _HYV4_HC_PRE_FORWARD = getattr(hy_hc.HYV4HCPreLayer.forward, "__wrapped__", hy_hc.HYV4HCPreLayer.forward)
@@ -68,6 +69,23 @@ def _hc_post_forward(self, x, residual, post):
     ):
         return triton_ihc_post(x, residual, post)
     return _HYV4_HC_POST_FORWARD(self, x, residual, post)
+
+
+def _isolate_hy4_fp4_init(original_init):
+    @wraps(original_init)
+    def init(self, *, vllm_config, prefix=""):
+        quant_config = vllm_config.quant_config
+        # FP8, ModelOpt and ModelSlim retain their exact config object and
+        # constructor path. Only a HY4 constructor can enter the FP4 adapter.
+        if type(quant_config) is not AscendFp8Config or quant_config.store_dtype not in ("mxfp4", "fp4"):
+            return original_init(self, vllm_config=vllm_config, prefix=prefix)
+        from vllm_ascend.patch.hy4_vl.fp4 import prepare_hy4_fp4_config
+
+        local_config = prepare_hy4_fp4_config(vllm_config)
+        with set_current_vllm_config(local_config):
+            return original_init(self, vllm_config=local_config, prefix=prefix)
+
+    return init
 
 
 @wraps(_HYV4_MTP_FORWARD)
@@ -123,6 +141,33 @@ def _prepare_mtp_fp8_expert_scale(quant_config, name, loaded_weight):
             elif ".mlp.experts." not in name:
                 loaded_weight = loaded_weight.view(torch.float8_e8m0fnu).float()
     return name, loaded_weight
+
+
+@wraps(_HYV4_LOAD_WEIGHTS)
+def _load_hy4_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    from vllm_ascend.patch.hy4_vl.fp4 import Hy4Fp4Config
+
+    if not isinstance(self.quant_config, Hy4Fp4Config):
+        return _HYV4_LOAD_WEIGHTS(self, weights)
+    # The mixed FP4 export also stores block-FP8 backbone projections with
+    # `.scale` names and raw E8M0 bytes, just like its MTP projections.
+    normalized = (_prepare_mtp_fp8_expert_scale(self.quant_config, name, weight) for name, weight in weights)
+    return _HYV4_LOAD_WEIGHTS(self, normalized)
+
+
+def _check_hy4_fp4_scales(model, loaded: set[str]) -> None:
+    """Check only after the owning model has consumed its entire weight stream."""
+    from vllm_ascend.patch.hy4_vl.fp4 import Hy4Fp4Config
+
+    if not isinstance(getattr(model, "quant_config", None), Hy4Fp4Config):
+        return
+    missing_scales = sorted(
+        name
+        for name, param in model.named_parameters()
+        if "weight_scale" in name and name not in loaded and not isinstance(param, KVCacheScaleParameter)
+    )
+    if missing_scales:
+        raise ValueError("Missing HY4 FP4 backbone checkpoint weight scales: " + ", ".join(missing_scales))
 
 
 def _checked_mtp_weights(model, weights):
@@ -267,6 +312,9 @@ hy_attention.Indexer = AscendHYV4Indexer
 hy_attention.MLAAttention = _defer_mla_initialization
 hy_attention.HYV4MLAAttention = AscendHYV4MLAAttention
 hy_model.HYV4MLAAttention = AscendHYV4MLAAttention
+hy_model.HYV4ForCausalLM.__init__ = _isolate_hy4_fp4_init(hy_model.HYV4ForCausalLM.__init__)
+hy_model.HYV4ForCausalLM.load_weights = _load_hy4_weights
+hy_mtp.HYV4MTP.__init__ = _isolate_hy4_fp4_init(hy_mtp.HYV4MTP.__init__)
 hy_mtp._create_mtp_quant_config = _create_mtp_quant_config
 hy_mtp._prepare_mtp_fp8_expert_scale = _prepare_mtp_fp8_expert_scale
 hy_mtp.HYV4MTP.load_weights = _load_mtp_weights
